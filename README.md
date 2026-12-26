@@ -12,6 +12,29 @@ opencode plugin add github:ahmadkhanloo/opencode-workspace-cleanup#v0.6.2
 
 In **Settings → Extensions → Plugins**, review the requested process permission and enable the plugin. Open **Workspace Cleanup** with `/cleanup`.
 
+## OpenCode plugin configuration
+
+As an alternative to the CLI, add this entry to the `plugins` array in
+`~/.config/opencode/opencode.json`. Keep your other entries and use only one
+installation method for this plugin.
+
+```json
+{
+  "plugins": ["github:ahmadkhanloo/opencode-workspace-cleanup#v0.6.2"]
+}
+```
+
+Restart OpenCode Desktop, then review and enable the plugin in **Settings → Extensions → Plugins**.
+
+## Native OpenCode Desktop integration
+
+This is a GUI plugin for **OpenCode Desktop V2 only**. The [package export](./package.json)
+`./gui-experimental` points to [plugin.toml](./plugin.toml), which declares
+`workspace-cleanup` and GUI contract `1.22`. The [Desktop entry point](./init.js)
+uses `plugin.defineWindow` from `@opencode/plugin` and registers its panel with `ctx.AddPanel`.
+
+The window registers `/cleanup` with `ctx.AddCommand`. Run it in an open workspace to see **Workspace Cleanup** and the workspace score. **Find matches** checks for duplicate and similar files. Scanning does not move files.
+
 ## Review and restore
 
 - **Scan** shows the workspace score and archive candidates. Nothing moves until you confirm a plan.
