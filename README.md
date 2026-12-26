@@ -7,7 +7,7 @@ Review workspace artifacts, identical files and near-duplicate text before movin
 Requires OpenCode Desktop V2 with GUI plugin contract 1.22 or later, and Node.js 22 or later.
 
 ```sh
-opencode plugin add github:ahmadkhanloo/opencode-workspace-cleanup#v0.6.1
+opencode plugin add github:ahmadkhanloo/opencode-workspace-cleanup#v0.6.2
 ```
 
 In **Settings → Extensions → Plugins**, review the requested process permission and enable the plugin. Open **Workspace Cleanup** with `/cleanup`.

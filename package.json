@@ -1,6 +1,6 @@
 {
   "name": "opencode-workspace-cleanup",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Review duplicate files and archive selected workspace artifacts with rollback in OpenCode Desktop V2",
   "license": "MIT",
   "repository": {

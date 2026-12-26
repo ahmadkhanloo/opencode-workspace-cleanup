@@ -37,7 +37,7 @@ module.exports = plugin.defineWindow((ctx) => {
   function prepareHelper() {
     if (!helperReady) {
       helperReady = (async () => {
-        const directory = "node-helper-0.6.1";
+        const directory = "node-helper-0.6.2";
         for (const [filename, source] of Object.entries(helperSources)) {
           const result = await App.WriteDataFileAsync(directory + "/" + filename, source, { temp: true, createDirs: true });
           if (!result?.ok) throw new Error("Could not prepare the workspace cleanup helper.");
@@ -199,7 +199,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
-  function scan() {
+  function scanWorkspace() {
     const root = workspaceRoot();
     const attempt = state.attempt + 1;
     state = {
@@ -328,7 +328,7 @@ module.exports = plugin.defineWindow((ctx) => {
         };
       }
       changed.Fire();
-      if (!state.actionError) scan();
+      if (!state.actionError) scanWorkspace();
       else loadStatus(root);
     });
   }
@@ -359,7 +359,7 @@ module.exports = plugin.defineWindow((ctx) => {
         state = { ...state, phase: "", actionError: "Rollback failed: " + String((e && e.message) || e) };
       }
       changed.Fire();
-      if (!state.actionError) scan();
+      if (!state.actionError) scanWorkspace();
       else loadStatus(root);
     });
   }
@@ -971,7 +971,7 @@ module.exports = plugin.defineWindow((ctx) => {
     ].join(":");
     if (state.status === "idle") {
       task.defer(() => {
-        if (!state.phase && state.status === "idle") scan();
+        if (!state.phase && state.status === "idle") scanWorkspace();
       });
     }
     return view.Memo("workspace-cleanup-panel", version, () => {
@@ -986,7 +986,7 @@ module.exports = plugin.defineWindow((ctx) => {
             icon: "refresh",
             label: "Rescan workspace",
             disabled: !!state.phase,
-            onPress: () => scan(),
+            onPress: () => scanWorkspace(),
           }),
         ])
       );
@@ -1019,7 +1019,7 @@ module.exports = plugin.defineWindow((ctx) => {
             size: "small",
             loading: state.phase === "scanning",
             disabled: !!state.phase,
-            onPress: () => scan(),
+            onPress: () => scanWorkspace(),
           })
         );
         return ui.col({ w: "full", pad: 16, gap: 12, fill: "bg-base", scrollY: true }, rows.filter(Boolean));
@@ -1143,8 +1143,8 @@ module.exports = plugin.defineWindow((ctx) => {
     mobile: { title: "Cleanup", order: 51, kind: "tab" },
     onFocus: () => {
       if (state.phase) return;
-      if (state.status === "idle") scan();
-      else if (state.root && state.root !== workspaceRoot()) scan();
+      if (state.status === "idle") scanWorkspace();
+      else if (state.root && state.root !== workspaceRoot()) scanWorkspace();
     },
     render: (view) => renderPanel(view),
   });

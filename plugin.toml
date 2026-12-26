@@ -1,7 +1,7 @@
 #:schema ../plugin.schema.json
 id = "workspace-cleanup"
 name = "Workspace Cleanup"
-version = "0.6.1"
+version = "0.6.2"
 contract = "1.22"
 entry = "init.js"
 description = "Review workspace artifacts, identical files and similar text. Archive selected files with rollback."
