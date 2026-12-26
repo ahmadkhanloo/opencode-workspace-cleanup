@@ -24,7 +24,7 @@ import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const ENGINE = path.resolve(HERE, "..", "plugins", "workspace-cleanup", "engine", "src");
+const ENGINE = path.resolve(HERE, "..", "engine", "src");
 const engineUrl = (name) => pathToFileURL(path.join(ENGINE, name)).href;
 
 // OpenCode-port defaults on top of the upstream resolveConfig() defaults.

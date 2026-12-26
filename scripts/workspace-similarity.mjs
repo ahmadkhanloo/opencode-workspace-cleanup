@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { open, realpath } from "node:fs/promises";
 import path from "node:path";
-import { explainPath, scanWorkspace } from "../plugins/workspace-cleanup/engine/src/scan.js";
+import { explainPath, scanWorkspace } from "../engine/src/scan.js";
 
 const maxBytes = 32 * 1024 * 1024;
 const textLimit = 256 * 1024;

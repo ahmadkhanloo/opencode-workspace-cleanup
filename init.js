@@ -8,8 +8,7 @@ const ui = require("@opencode/ui");
 // archive) and restore is performed by ../scripts/workspace-cleanup.mjs, which
 // wraps the vendored upstream engine (../engine/src, MIT).
 
-const path = require("node:path");
-const SCRIPT = path.resolve(__dirname, "..", "..", "scripts", "workspace-cleanup.mjs");
+const helperSources = require("./helper-sources.js");
 const NODE_CANDIDATES = ["node", "C:\\Program Files\\nodejs\\node.exe"];
 const MAX_CANDIDATES_SHOWN = 60;
 const MAX_PLAN_ENTRIES_SHOWN = 60;
@@ -33,6 +32,21 @@ module.exports = plugin.defineWindow((ctx) => {
   const I18n = ctx.GetService("I18n");
   const Sessions = ctx.GetService("Sessions");
   const Process = ctx.GetService("Process");
+  const App = ctx.GetService("App");
+  let helperReady;
+  function prepareHelper() {
+    if (!helperReady) {
+      helperReady = (async () => {
+        const directory = "node-helper-0.6.1";
+        for (const [filename, source] of Object.entries(helperSources)) {
+          const result = await App.WriteDataFileAsync(directory + "/" + filename, source, { temp: true, createDirs: true });
+          if (!result?.ok) throw new Error("Could not prepare the workspace cleanup helper.");
+        }
+        return App.TempDir() + "/" + directory + "/scripts/workspace-cleanup.mjs";
+      })().catch(error => { helperReady = undefined; throw error; });
+    }
+    return helperReady;
+  }
   let Composer = null;
   let Store = null;
   try {
@@ -130,11 +144,12 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function runCli(args, timeoutSec) {
+    const script = await prepareHelper();
     let lastError = "";
     for (const program of NODE_CANDIDATES) {
       let res;
       try {
-        res = await Process.RunAsync({ program, args: [SCRIPT, ...args], timeout: timeoutSec });
+        res = await Process.RunAsync({ program, args: [script, ...args], timeout: timeoutSec });
       } catch (e) {
         lastError = String((e && e.message) || e);
         continue;
