@@ -593,6 +593,7 @@ export async function scanWorkspace(inputRoot, config, signal) {
         size: info.size,
         mtimeMs: info.mtimeMs,
         sourceExists: true,
+        comparisonAllowed: !policyProtected && !ignored && isUnderManagedRoot(relPath, resolvedConfig),
         organization,
         ...(catalogSuppressed && catalogHint.status ? { status: catalogHint.status } : {}),
       }

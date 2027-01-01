@@ -9,9 +9,24 @@ const ui = require("@opencode/ui");
 // wraps the vendored upstream engine (../engine/src, MIT).
 
 const helperSources = require("./helper-sources.js");
+let helperPacked = "";
+try {
+  helperPacked = require("./helper-packed.js");
+} catch (_e) {
+  helperPacked = "";
+}
 const NODE_CANDIDATES = ["node", "C:\\Program Files\\nodejs\\node.exe"];
 const MAX_CANDIDATES_SHOWN = 60;
 const MAX_PLAN_ENTRIES_SHOWN = 60;
+// Fallback writer used when the runtime's data-file API refuses the write
+// (for example when the plugin data quota is full). The gzip + base64 payload
+// travels in chunks as command-line arguments so it stays under Windows'
+// 32 KiB command-line and environment-block limits.
+const HELPER_DIR = "node-helper-0.7.0";
+const HELPER_ENTRY = "scripts/workspace-cleanup.mjs";
+const HELPER_CHUNK = 18000;
+const HELPER_WRITE_CHUNK = "const fs=require('fs'),p=require('path');const f=process.argv[1],c=process.argv[2],m=process.argv[3];fs.mkdirSync(p.dirname(f),{recursive:true});if(m==='w')fs.writeFileSync(f,c);else fs.appendFileSync(f,c);";
+const HELPER_UNPACK = "const fs=require('fs'),p=require('path'),z=require('zlib');const d=JSON.parse(z.gunzipSync(Buffer.from(fs.readFileSync(process.argv[1],'utf8'),'base64')).toString('utf8'));const root=process.argv[2];for(const k of Object.keys(d)){const f=p.join(root,k);fs.mkdirSync(p.dirname(f),{recursive:true});fs.writeFileSync(f,d[k]);}fs.rmSync(process.argv[1],{force:true});";
 
 const CLASS_TONE = {
   protected: "neutral",
@@ -34,18 +49,99 @@ module.exports = plugin.defineWindow((ctx) => {
   const Process = ctx.GetService("Process");
   const App = ctx.GetService("App");
   let helperReady;
-  function prepareHelper() {
+  let helperDiag = { state: "unknown", path: "", error: "" };
+  let repairing = false;
+  function prepareHelper(options) {
+    const preferNode = !!(options && options.preferNode);
     if (!helperReady) {
       helperReady = (async () => {
-        const directory = "node-helper-0.6.2";
-        for (const [filename, source] of Object.entries(helperSources)) {
-          const result = await App.WriteDataFileAsync(directory + "/" + filename, source, { temp: true, createDirs: true });
-          if (!result?.ok) throw new Error("Could not prepare the workspace cleanup helper.");
+        const tempRoot = String(App.TempDir() || "").replace(/[\\/]+$/, "");
+        const dataRoot = typeof App.PluginDataDir === "function" ? String(App.PluginDataDir() || "").replace(/[\\/]+$/, "") : "";
+        const reasons = [];
+        const entry = root => root + "/" + HELPER_DIR + "/" + HELPER_ENTRY;
+        const viaRuntime = async (root, temp) => {
+          try {
+            for (const [filename, source] of Object.entries(helperSources)) {
+              const result = await App.WriteDataFileAsync(HELPER_DIR + "/" + filename, source, { temp, createDirs: true });
+              if (!result || !result.ok) {
+                const detail = result && (result.error || result.message);
+                reasons.push("runtime write " + filename + ": " + (detail ? String(detail) : "write was not confirmed"));
+                return "";
+              }
+            }
+            return entry(root);
+          } catch (error) {
+            reasons.push("runtime write: " + String((error && error.message) || error));
+            return "";
+          }
+        };
+        const nodeCall = async args => {
+          for (const program of NODE_CANDIDATES) {
+            try {
+              const result = await Process.RunAsync({ program, args, timeout: 30 });
+              if (result && !result.error && !result.timedOut && (result.code === 0 || result.code === undefined || result.ok === true)) return true;
+              const detail = result && (result.error || result.stderr || ("exit " + result.code));
+              reasons.push("node write: " + String(detail || "no result").trim().slice(0, 160));
+            } catch (error) {
+              reasons.push("node write: " + String((error && error.message) || error));
+            }
+          }
+          return false;
+        };
+        const viaNode = async root => {
+          if (!helperPacked) {
+            reasons.push("node write: packed helper is unavailable");
+            return "";
+          }
+          const base = root + "/" + HELPER_DIR;
+          const payload = root + "/" + HELPER_DIR + ".payload";
+          for (let i = 0, part = 0; i < helperPacked.length; i += HELPER_CHUNK, part += 1) {
+            const ok = await nodeCall(["-e", HELPER_WRITE_CHUNK, payload, helperPacked.slice(i, i + HELPER_CHUNK), part === 0 ? "w" : "a"]);
+            if (!ok) return "";
+          }
+          const ok = await nodeCall(["-e", HELPER_UNPACK, payload, base]);
+          return ok ? entry(root) : "";
+        };
+        let path = "";
+        let source = "";
+        if (preferNode) {
+          if (tempRoot) { path = await viaNode(tempRoot); if (path) source = "node"; }
+          if (!path && tempRoot) { path = await viaRuntime(tempRoot, true); if (path) source = "runtime"; }
+        } else {
+          if (tempRoot) { path = await viaRuntime(tempRoot, true); if (path) source = "runtime"; }
+          if (!path && tempRoot) { path = await viaNode(tempRoot); if (path) source = "node"; }
         }
-        return App.TempDir() + "/" + directory + "/scripts/workspace-cleanup.mjs";
-      })().catch(error => { helperReady = undefined; throw error; });
+        if (!path && dataRoot) {
+          path = await viaRuntime(dataRoot, false); if (path) source = "runtime";
+          if (!path) { path = await viaNode(dataRoot); if (path) source = "node"; }
+        }
+        if (!path) throw new Error("Could not prepare the workspace cleanup helper: " + reasons.join("; "));
+        helperDiag = { state: source, path, error: "" };
+        return path;
+      })().catch(error => {
+        helperDiag = { state: "error", path: "", error: String((error && error.message) || error) };
+        helperReady = undefined;
+        throw error;
+      });
     }
     return helperReady;
+  }
+  async function repairHelper() {
+    if (repairing || state.phase || state.plan) return;
+    repairing = true;
+    helperDiag = { state: "repairing", path: helperDiag.path, error: "" };
+    changed.Fire();
+    try {
+      helperReady = undefined;
+      await prepareHelper({ preferNode: true });
+      state = { ...state, actionError: "", actionNote: "" };
+      repairing = false;
+      scanWorkspace();
+    } catch (error) {
+      helperDiag = { state: "error", path: "", error: String((error && error.message) || error) };
+      repairing = false;
+      changed.Fire();
+    }
   }
   let Composer = null;
   let Store = null;
@@ -227,12 +323,18 @@ module.exports = plugin.defineWindow((ctx) => {
           ...state,
           status: "ready",
           phase: "",
-          root: data.root || root,
+          root,
           scan: data,
           error: "",
         };
         changed.Fire();
-        loadStatus(data.root || root);
+        const model = fileReview();
+        model.selected.clear();
+        model.restore.clear();
+        invalidateReview(model);
+        if (model.section === "similar") findSimilar();
+        else if (model.views[model.section]) reviewTask(loadReview);
+        loadStatus(root);
       } catch (e) {
         if (state.attempt !== attempt) return;
         state = {
@@ -270,9 +372,12 @@ module.exports = plugin.defineWindow((ctx) => {
     changed.Fire();
     task.spawn(async () => {
       try {
+        const kept = encodeURIComponent(JSON.stringify([...fileReview().decisions.values()].filter(item =>
+          item.action === "retain" && Number.isFinite(item.size) && Number.isFinite(item.modified))));
+        if (!pair && kept.length + encodeURIComponent(JSON.stringify(excluded)).length > 18000) throw new Error("Too many exclusions for one plan. Review a smaller workspace.");
         const { data } = await runCli(["plan", "--root", root, "--json", "--limit", "50000",
           ...(pair ? ["--pair", encodeURIComponent(JSON.stringify(pair))]
-            : ["--exclude", encodeURIComponent(JSON.stringify(excluded))])], 300);
+            : ["--exclude", encodeURIComponent(JSON.stringify(excluded)), "--kept", kept])], 300);
         if (!data.ok) throw new Error(data.error || "Plan failed");
         if (data.entriesTruncated || data.entries.length !== data.selectedCount) {
           throw new Error("Incomplete plan. Reduce maxArchiveFiles and retry.");
@@ -386,6 +491,9 @@ module.exports = plugin.defineWindow((ctx) => {
         const { data } = await runCli(["similar", "--root", root, "--json", "--limit", "200"], 180);
         if (!data.ok) throw new Error(data.error);
         state = { ...state, similar: data, similarPage: 0 };
+        const model = fileReview();
+        for (const id of ["files", "overview"]) { model.views[id].page = null; model.views[id].offset = 0; }
+        model.diffPair = null;
       } catch (error) {
         state = { ...state, actionError: String(error.message || error), similar: null };
       } finally {
@@ -395,58 +503,521 @@ module.exports = plugin.defineWindow((ctx) => {
     });
   }
 
-  function similarFiles() {
-    const results = state.similar;
-    const items = [
-      ui.row({ align: "center", gap: 8, w: "full" }, [
-        ui.text("Similar files", { size: 14, weight: "semibold", grow: 1 }),
-        ui.button({
-          text: state.phase === "similar" ? "Comparing…" : results ? "Compare again" : "Find matches",
-          variant: "outline", size: "small", disabled: !!state.phase || !!state.plan,
-          onPress: findSimilar,
+  const reviewStore = Store ? Store.Value("workspaceFileDecisions", {}) : null;
+  let review = {};
+  const requestArg = value => encodeURIComponent(JSON.stringify(value));
+  const resultPageSize = 12;
+  const reviewTabs = [
+    { id: "overview", label: "Overview" },
+    { id: "files", label: "All files" },
+    { id: "similar", label: "Similar" },
+    { id: "archive", label: "Archive" },
+  ];
+
+  function fileReview() {
+    if (review.root !== state.root) {
+      const records = reviewStore?.Get() || {};
+      review = {
+        root: state.root, section: "overview", selected: new Map(), fileFilter: "files", selectionOpen: false,
+        views: { overview: { offset: 0 }, files: { offset: 0 }, archive: { offset: 0 } },
+        decisions: new Map(records[state.root] || []), restore: new Map(),
+      };
+    }
+    return review;
+  }
+
+  function saveDecisions(model) {
+    if (!reviewStore) return;
+    reviewStore.Set({ ...reviewStore.Get(), [model.root]: [...model.decisions] });
+  }
+
+  function reviewTask(work) {
+    const model = fileReview();
+    if (state.phase || state.plan || workspaceRoot() !== model.root) return;
+    model.error = "";
+    model.note = "";
+    state = { ...state, phase: "file-review" };
+    changed.Fire();
+    task.defer(async () => {
+      const call = async (command, args = []) => {
+        if (workspaceRoot() !== model.root) throw new Error("Workspace changed. Open the review again.");
+        const { data } = await runCli([command, "--root", model.root, "--json", ...args], 180);
+        if (!data.ok && !(command === "apply" && data.runId && Array.isArray(data.errors))) {
+          throw new Error(data.error || data.message || "Workspace review failed");
+        }
+        return data;
+      };
+      try {
+        await work(call, model);
+      } catch (error) {
+        model.error = String(error.message || error);
+      } finally {
+        state = { ...state, phase: "" };
+        changed.Fire();
+      }
+    });
+  }
+
+  function invalidateReview(model) {
+    for (const view of Object.values(model.views)) { view.page = null; view.offset = 0; }
+    model.diff = null;
+    model.diffPair = null;
+  }
+
+  async function loadReview(call, model, section = model.section) {
+    const view = model.views[section];
+    if (!view) return;
+    const limit = section === "overview" ? 40 : resultPageSize;
+    const args = ["--offset", String(view.offset), "--limit", String(limit)];
+    const archive = section === "archive";
+    if (!archive) {
+      args.push("--request", requestArg({ section: section === "overview" ? "attention" : model.fileFilter, compare: section !== "overview" }));
+    }
+    view.page = await call(archive ? "archives" : "inventory", args);
+    view.page.nextOffset = view.offset + view.page.files.length;
+    if (view.offset && view.offset >= view.page.total) {
+      view.offset = Math.max(0, Math.floor((view.page.total - 1) / resultPageSize) * resultPageSize);
+      await loadReview(call, model, section);
+    }
+  }
+
+  function switchReviewSection(section) {
+    const model = fileReview();
+    if (state.phase || state.plan || model.confirmation || !reviewTabs.some(tab => tab.id === section)) return;
+    model.section = section;
+    model.diffPair = null;
+    model.diff = null;
+    model.error = "";
+    model.note = "";
+    if (section === "similar" && !state.similar) findSimilar();
+    else if (model.views[section] && !model.views[section].page) reviewTask(loadReview);
+    else changed.Fire();
+  }
+
+  async function refreshAfterActions(call, model) {
+    const refreshMatches = model.section === "similar";
+    invalidateReview(model);
+    state = { ...state, scan: null, similar: null, similarPage: 0 };
+    try {
+      const scan = await call("scan", ["--limit", "500"]);
+      state = { ...state, scan, error: "" };
+      if (refreshMatches) {
+        const similar = await call("similar", ["--limit", "200"]);
+        state = { ...state, similar };
+      }
+      await loadReview(call, model);
+    } catch (error) {
+      model.error = [model.error, "Refresh failed: " + error.message].filter(Boolean).join("\n");
+      if (!state.scan) state = { ...state, error: model.error };
+    }
+    await loadStatus(model.root);
+  }
+
+  function openComparison(match, offset = 0) {
+    reviewTask(async (call, model) => {
+      model.diff = null;
+      model.diffPair = match;
+      model.diffSection = model.section;
+      if (match.kind === "identical") {
+        model.diff = { total: 0, changes: [] };
+        return;
+      }
+      model.diff = await call("diff", ["--request", requestArg({ left: match.left, right: match.right }),
+        "--offset", String(offset)]);
+    });
+  }
+
+  function reviewButton(text, onPress, extra = {}) {
+    return ui.button({ text, onPress, size: "small", variant: "outline", disabled: !!state.phase || !!state.plan, ...extra });
+  }
+
+  function reviewText(text, extra = {}) {
+    return ui.text(text, { size: 12, wrap: true, ...extra });
+  }
+
+  function reviewSurface(children, extra = {}) {
+    return ui.col({
+      w: "full", gap: 10, pad: 12, radius: 12, fill: "surface-1",
+      border: "border-weak", borderWidth: 1, ...extra,
+    }, children);
+  }
+
+  function helperBadgeInfo() {
+    if (helperDiag.state === "error") return { text: "Needs repair", variant: "danger" };
+    if (helperDiag.state === "node") return { text: "Node fallback", variant: "warning" };
+    if (helperDiag.state === "runtime") return { text: "Ready", variant: "success" };
+    if (helperDiag.state === "repairing") return { text: "Repairing", variant: "accent" };
+    return { text: "Not checked", variant: "neutral" };
+  }
+
+  function renderTroubleshooting() {
+    const info = helperBadgeInfo();
+    const detail =
+      helperDiag.state === "node" ? "The runtime refused to write the helper files (for example because the plugin data quota is full), so they were written directly with Node."
+        : helperDiag.state === "runtime" ? "The helper files are written by the runtime."
+          : helperDiag.state === "repairing" ? "Rewriting the helper files…"
+            : helperDiag.state === "error" ? "The helper could not be prepared. Repair helper rewrites it directly with Node and retries the scan."
+              : "The helper has not been prepared yet.";
+    return reviewSurface([
+      ui.row({ w: "full", wrap: true, align: "center", justify: "between", gap: 8 }, [
+        reviewText("Troubleshooting & repair", { weight: "semibold", size: 13, grow: 1 }),
+        badge(info.text, info.variant),
+      ]),
+      reviewText(detail, { color: "text-weak" }),
+      helperDiag.path ? reviewText(helperDiag.path, { color: "text-weak", size: 11, mono: true, selectable: true }) : null,
+      helperDiag.error ? reviewText(helperDiag.error, { color: "status-danger", selectable: true }) : null,
+      ui.row({ wrap: true, gap: 8 }, [
+        reviewButton(repairing ? "Repairing…" : "Repair helper", () => repairHelper(), {
+          variant: "outline", loading: repairing, disabled: repairing || !!state.phase || !!state.plan, label: "Repair helper files",
         }),
       ]),
-      ui.text("Exact copies and text with at least 90% overlap. Select a file to preview its archive plan.",
-        { size: 11, wrap: true, color: "text-weak" }),
-    ];
-    if (results) {
-      const start = state.similarPage * 5;
-      items.push(ui.text(results.count + (results.count === 1 ? " match · " : " matches · ") + results.checked + " checked" +
-        (results.bounded ? " · limited scan (" + results.skipped + " skipped)" : ""),
-        { size: 11, wrap: true, color: results.bounded ? "status-warning" : "text-weak" }));
-      for (const match of results.matches.slice(start, start + 5)) {
-        const identical = match.kind === "identical";
-        const files = [match.left, match.right];
-        items.push(ui.col({ w: "full", fill: "surface-1", radius: 12, pad: 12, gap: 8 }, [
-          badge(identical ? "Identical bytes" : Math.floor(match.similarity * 100) + "% text overlap · review differences",
-            identical ? "accent" : "warning"),
-          ...files.map((file, index) => ui.col({ gap: 4, w: "full" }, [
-            ui.text(file.path, { size: 12, mono: true, wrap: true, selectable: true }),
-            ui.row({ w: "full", align: "center", gap: 6, wrap: true }, [
-              ui.text(fmtBytes(file.size) + " · " + I18n.Date(file.modified, "dateTime"),
-                { color: "text-weak", size: 11, grow: 1 }),
-              file.readOnly ? badge("Protected", "neutral") : ui.button({
-                text: "Plan archive", size: "small", variant: "outline",
-                disabled: !!state.phase || !!state.plan || state.scan.truncated,
-                onPress: () => buildPlan([], { keep: files[1 - index], move: file }),
-              }),
-            ]),
-          ])),
-        ]));
-      }
-      if (results.matches.length > 5) {
-        const changePage = offset => {
-          state = { ...state, similarPage: state.similarPage + offset };
+    ].filter(Boolean));
+  }
+
+  function comparisonRows(model) {
+    const pair = model.diffPair;
+    const diff = model.diff;
+    const heading = similarityLabel(pair);
+    const version = versionLabel(pair.evidence);
+    const line = change => reviewText((change.side === "left" ? "− " : "+ ") + change.line + " " + change.text,
+      { mono: true, selectable: true, color: change.side === "left" ? "status-danger" : "status-success" });
+    const pane = side => {
+      const file = pair[side];
+      const changes = (diff?.changes || []).filter(change => change.side === side);
+      return reviewSurface([
+        reviewText(pair.evidence?.older === file.path ? (pair.evidence.probable ? "Possibly older" : "Older version")
+          : pair.evidence?.older && !pair.evidence.probable ? "Newer version" : side === "left" ? "Left file" : "Right file",
+          { weight: "semibold", color: side === "left" ? "status-danger" : "status-success" }),
+        reviewText(file.path, { weight: "semibold", selectable: true }),
+        reviewText(I18n.Date(file.modified, "dateTime") + " · " + fmtBytes(file.size), { color: "text-weak" }),
+        ...(changes.length ? [ui.col({ w: "full", gap: 5, pad: 8, radius: 6, fill: "bg-base" }, changes.map(line))] : []),
+      ], { w: 310, maxW: "full", grow: 1, align: "start" });
+    };
+    return [
+      ui.row({ w: "full", wrap: true, gap: 8, align: "center" }, [
+        reviewButton(model.diffSection === "similar" ? "← Back to matches" : "← Back to " + reviewTabs.find(tab => tab.id === model.diffSection).label, () => {
+          model.diff = null;
+          model.diffPair = null;
+          model.error = "";
           changed.Fire();
-        };
-        items.push(ui.row({ gap: 8, align: "center" }, [
-          ui.button({ text: "Previous", disabled: start === 0, onPress: () => changePage(-1) }),
-          ui.text((state.similarPage + 1) + " / " + Math.ceil(results.matches.length / 5)),
-          ui.button({ text: "Next", disabled: start + 5 >= results.matches.length, onPress: () => changePage(1) }),
-        ]));
+        }),
+        reviewText("Content diff", { size: 16, weight: "semibold", grow: 1 }),
+        badge(heading, "accent"),
+      ]),
+      version ? reviewText(version, { color: "text-weak" }) : null,
+      ui.row({ w: "full", wrap: true, gap: 10 }, [pane("left"), pane("right")]),
+      diff?.total === 0 ? reviewText(pair.kind === "identical" ? "File contents are identical." : "No line differences.") : null,
+      diff?.total ? ui.row({ wrap: true, gap: 8 }, [
+        reviewButton("Previous differences", () => openComparison(pair, diff.offset - 24), { disabled: !!state.phase || diff.offset === 0 }),
+        reviewText((diff.offset + 1) + "–" + (diff.offset + diff.changes.length) + " of " + diff.total + " changed lines"),
+        reviewButton("Next differences", () => openComparison(pair, diff.offset + 24), { disabled: !!state.phase || diff.offset + 24 >= diff.total }),
+      ]) : null,
+    ].filter(Boolean);
+  }
+
+  function previewFileActions(action, file) {
+    reviewTask(async (call, model) => {
+      const selection = (file ? [file] : [...model.selected.values()]).map(item => ({
+        path: item.path, size: item.size, modified: item.modified, action,
+      }));
+      if (!selection.length) return;
+      const encoded = requestArg(selection);
+      if (encoded.length > 20000) throw new Error("Selection is too large for one Windows command. Review a smaller group.");
+      const plan = await call("plan", ["--request", encoded]);
+      model.confirmation = { plan };
+    });
+  }
+
+  function applyFileActions() {
+    reviewTask(async (call, model) => {
+      const plan = model.confirmation.plan;
+      try {
+        const run = await call("apply", ["--plan", plan.planId, "--token", plan.token, "--confirm"]);
+        for (const entry of run.entries || []) {
+          if (["recycled", "quarantined"].includes(entry.status)) {
+            model.decisions.delete(entry.relativePath);
+            model.selected.delete(entry.relativePath);
+          }
+        }
+        saveDecisions(model);
+        model.note = (run.counts.quarantined || 0) + " archived · " + (run.counts.recycled || 0) + " sent to Recycle Bin.";
+        model.error = (run.errors || []).map(error => error.relativePath + " · " + error.message).join("\n");
+        await refreshAfterActions(call, model);
+      } finally {
+        model.confirmation = null;
       }
+    });
+  }
+
+  function applyRestore() {
+    reviewTask(async (call, model) => {
+      const groups = new Map();
+      for (const [key, file] of model.confirmation.restore) {
+        if (!groups.has(file.runId)) groups.set(file.runId, []);
+        groups.get(file.runId).push({ key, file });
+      }
+      const errors = [];
+      let restored = 0;
+      for (const [runId, entries] of groups) {
+        try {
+          const encoded = requestArg(entries.map(({ file }) => file.path));
+          if (encoded.length > 20000) throw new Error("Restore selection is too large. Choose a smaller group.");
+          const result = await call("restore", ["--run", runId, "--confirm", "--request", encoded]);
+          restored += result.restored || 0;
+          const problems = [...(result.conflicts || []), ...(result.errors || [])];
+          const failed = new Set(problems.map(item => item.relativePath));
+          errors.push(...problems.map(item => item.relativePath + " · " + (item.message || item.code)));
+          entries.filter(({ file }) => !failed.has(file.path)).forEach(({ key }) => model.restore.delete(key));
+        } catch (error) {
+          errors.push(runId + " · " + error.message);
+        }
+      }
+      model.confirmation = null;
+      model.note = restored + " restored.";
+      model.error = errors.join("\n");
+      await refreshAfterActions(call, model);
+    });
+  }
+
+  function isKept(model, file) {
+    const decision = model.decisions.get(file.path);
+    return decision?.action === "retain" && Number.isFinite(decision.size) && Number.isFinite(decision.modified)
+      && decision.size === file.size && decision.modified === file.modified;
+  }
+
+  function toggleKeep(model, file) {
+    if (!reviewStore) { model.error = "Cannot save decisions: plugin storage is unavailable."; changed.Fire(); return; }
+    model.error = "";
+    if (isKept(model, file)) model.decisions.delete(file.path);
+    else model.decisions.set(file.path, { path: file.path, size: file.size, modified: file.modified, action: "retain" });
+    model.selected.delete(file.path);
+    saveDecisions(model);
+    changed.Fire();
+  }
+
+  function showRestoreConfirmation(model, selection) {
+    model.error = "";
+    model.note = "";
+    model.confirmation = { restore: new Map(selection) };
+    changed.Fire();
+  }
+
+  function actionButton(text, tone, onPress, label) {
+    return ui.row({ radius: 6, border: tone, borderWidth: 1 }, [
+      reviewButton(text, onPress, { label }),
+    ]);
+  }
+
+  function selectButton(selection, key, file, disabled = false) {
+    const checked = selection.has(key);
+    return reviewButton(checked ? "☑" : "☐", () => {
+      if (checked) selection.delete(key);
+      else selection.set(key, file);
+      changed.Fire();
+    }, {
+      disabled: disabled || !!state.phase || !!state.plan,
+      label: (checked ? "Deselect " : "Select ") + file.path,
+      variant: checked ? "primary" : "outline",
+    });
+  }
+
+  function fileName(file, metadata, status) {
+    const parts = file.path.split(/[\\/]/);
+    const name = parts.pop();
+    const folder = parts.join("/");
+    return ui.col({ minW: 145, grow: 1, gap: 2 }, [
+      ui.row({ wrap: true, gap: 6, align: "center" }, [
+        reviewText(name, { selectable: true, weight: "semibold", size: 13 }),
+        ...(status ? [badge(status, status === "Similar" ? "accent" : "warning")] : []),
+      ]),
+      reviewText([folder, metadata].filter(Boolean).join(" · "), { color: "text-weak", size: 11 }),
+    ]);
+  }
+
+  function fileRow(model, file, match = file.match, key = file.path, showCompare = true) {
+    const kept = isKept(model, file);
+    const protectedFile = file.readOnly || file.status?.includes("Protected");
+    const status = ["Needs review", "Older version", "Possibly older", "Identical", "Similar", "Protected"]
+      .find(value => file.status?.includes(value));
+    const actions = [
+      actionButton(kept ? "Undo keep" : "Keep", "status-success", () => toggleKeep(model, file), "Keep " + file.path),
+    ];
+    if (showCompare && match) actions.push(reviewButton("Compare", () => openComparison(match)));
+    if (!protectedFile && !kept) {
+      actions.push(
+        actionButton("Move to archive", "status-info", () => previewFileActions("archive", file), "Move to archive " + file.path),
+        actionButton("Recycle bin", "status-danger", () => previewFileActions("delete", file), "Move to recycle bin " + file.path),
+      );
     }
-    return ui.col({ w: "full", gap: 8, pad: 12, radius: 14, fill: "surface-2" }, items);
+    return ui.row({ key, w: "full", wrap: true, gap: 8, align: "center", py: 9, px: 6 }, [
+      ui.row({ grow: 1, minW: 180, gap: 8, align: "center" }, [
+        selectButton(model.selected, file.path, file, protectedFile || kept),
+        fileName(file, fmtBytes(file.size) + " · " + I18n.Date(file.modified, "dateTime"), status),
+      ]),
+      file.reason ? reviewText(file.reason, { w: "full", color: "text-weak" }) : null,
+      ui.row({ wrap: true, gap: 6, align: "center" }, actions),
+    ].filter(Boolean));
+  }
+
+  function archiveRow(model, file) {
+    const key = JSON.stringify([file.runId, file.path]);
+    return ui.row({ key, w: "full", wrap: true, align: "center", gap: 8, py: 9, px: 6 }, [
+      selectButton(model.restore, key, file),
+      fileName(file, file.runId),
+      actionButton("Restore", "status-success", () => showRestoreConfirmation(model, [[key, file]]), "Restore " + file.path),
+    ]);
+  }
+
+  function reviewRows(model) {
+    const files = model.section !== "archive";
+    const view = model.views[model.section];
+    const page = view.page;
+    const pageBy = amount => reviewTask(async (call, current) => {
+      view.offset += amount * resultPageSize;
+      await loadReview(call, current);
+    });
+    if (!page) return state.phase ? [] : [reviewButton("Load " + (files ? "files" : "archive"), () => reviewTask(loadReview))];
+    return [
+      ui.row({ w: "full", wrap: true, align: "center", gap: 8 }, [
+        reviewText(reviewTabs.find(tab => tab.id === model.section)?.label || "Files", { size: 17, weight: "semibold" }),
+        badge(fmtNum(page.total) + (page.total === 1 ? " file" : " files"), "subtle"),
+        ...(page.limited ? [badge("Limited scan", "warning")] : []),
+      ]),
+      ...(files && model.section === "files" ? [ui.segmented({
+        key: "files-filter", w: "full", showLabels: true, value: model.fileFilter,
+        items: [{ id: "files", label: "All" }, { id: "older", label: "Older versions" }, { id: "review", label: "Needs review" }],
+        onChange: ev => { if (!ev?.value || state.phase) return; model.fileFilter = ev.value; view.offset = 0; view.page = null; reviewTask(loadReview); },
+      })] : []),
+      ...(page.files.length ? [
+        reviewSurface(
+          page.files.flatMap((file, index) => [
+            ...(index ? [ui.divider({ w: "full", color: "border-weak" })] : []),
+            files ? fileRow(model, file) : archiveRow(model, file),
+          ]), { gap: 0, pad: 6 }),
+      ] : [
+        reviewText(files && model.section !== "files" ? "No files in this view."
+          : files ? "No files to review." : "No files in the archive.", { color: "text-weak" }),
+      ]),
+      ...(page.total > resultPageSize ? [ui.row({ wrap: true, align: "center", gap: 8 }, [
+        reviewButton("Previous", () => pageBy(-1), { disabled: !!state.phase || !view.offset }),
+        reviewText((view.offset + 1) + "–" + (view.offset + page.files.length) + " of " + page.total),
+        reviewButton("Next", () => pageBy(1), { disabled: !!state.phase || view.offset + resultPageSize >= page.total }),
+      ])] : []),
+    ];
+  }
+
+  function selectionBar(model) {
+    const archive = model.section === "archive";
+    const selection = archive ? model.restore : model.selected;
+    const count = selection.size;
+    if (!count) return null;
+    const bulkKeep = () => {
+      if (!reviewStore) { model.error = "Cannot save decisions: plugin storage is unavailable."; changed.Fire(); return; }
+      model.error = "";
+      for (const file of model.selected.values()) {
+        model.decisions.set(file.path, { path: file.path, size: file.size, modified: file.modified, action: "retain" });
+      }
+      model.selected.clear(); saveDecisions(model); changed.Fire();
+    };
+    return ui.col({ w: "full", gap: 8, pad: 10, radius: 10, fill: "surface-2", border: "border-weak", borderWidth: 1 }, [
+      ui.row({ w: "full", wrap: true, align: "center", gap: 6 }, [
+        reviewButton(count + " selected " + (model.selectionOpen ? "▴" : "▾"), () => { model.selectionOpen = !model.selectionOpen; changed.Fire(); }),
+        reviewButton("Clear", () => { selection.clear(); model.selectionOpen = false; changed.Fire(); }),
+        ...(archive ? [reviewButton("Restore selected", () => showRestoreConfirmation(model, model.restore))] : [
+          reviewButton("Keep selected", bulkKeep),
+          reviewButton("Archive selected", () => previewFileActions("archive")),
+          reviewButton("Recycle selected", () => previewFileActions("delete")),
+        ]),
+      ]),
+      ...(model.selectionOpen ? [ui.col({ w: "full", maxH: 180, scrollY: true, gap: 4 }, [...selection.entries()].map(([key, file]) =>
+        ui.row({ key: "selected-" + key, w: "full", gap: 6, align: "center" }, [
+          reviewText(file.path, { grow: 1, selectable: true }),
+          reviewButton("Remove", () => { selection.delete(key); changed.Fire(); }, { label: "Remove from selection " + file.path }),
+        ])))] : []),
+    ]);
+  }
+
+  function workspaceReview(model) {
+    let rows;
+    if (model.confirmation) {
+      const { plan, restore } = model.confirmation;
+      rows = [
+        reviewText((plan ? "Confirm file actions" : "Confirm restore") + " (" + (plan ? plan.entries.length : restore.size) + ")",
+          { weight: "semibold", size: 14 }),
+        ui.col({ w: "full", gap: 8, pad: 10, radius: 8, fill: "surface-1" },
+          plan ? plan.entries.map(entry => reviewText(entry.relativePath + " → " +
+            (entry.action === "delete" ? "Windows Recycle Bin" : plan.archiveRoot), { selectable: true }))
+            : [...restore.values()].map(entry => reviewText(entry.archivedPath + " → " + entry.path, { selectable: true }))),
+        ui.row({ wrap: true, gap: 8 }, [
+          reviewButton("Cancel", () => { model.confirmation = null; changed.Fire(); }),
+          reviewButton(plan
+            ? (plan.entries[0].action === "delete" ? "Send to Recycle Bin" : "Confirm archive")
+            : restore.size === 1 ? "Restore file" : "Restore selected files",
+            plan ? applyFileActions : applyRestore, { variant: "primary" }),
+        ]),
+      ];
+    } else if (model.diffPair && model.diffSection === model.section) {
+      rows = comparisonRows(model);
+    } else if (model.section === "similar") {
+      rows = similarFiles(model);
+    } else {
+      rows = reviewRows(model);
+    }
+    return ui.col({ w: "full", gap: 8 }, [
+      ...(state.phase === "file-review" ? [reviewText("Working…", { color: "text-weak" })] : []),
+      ...(model.note ? [reviewText(model.note, { color: "status-success" })] : []),
+      ...(model.error ? [reviewText(model.error, { color: "status-danger", selectable: true })] : []),
+      ...rows,
+    ]);
+  }
+
+  function similarityLabel(match) {
+    return match.kind === "identical" ? "100% · Identical" : Math.floor(match.similarity * 100) + "% similar";
+  }
+
+  function versionLabel(version) {
+    if (version?.conflict) return "Needs review · date and filename version disagree";
+    if (version?.older) return (version.probable ? "Possibly older · " : "Older version · ") + version.older;
+    return "";
+  }
+
+  function similarFiles(model) {
+    const results = state.similar;
+    const start = state.similarPage * 5;
+    const changePage = offset => {
+      state = { ...state, similarPage: state.similarPage + offset };
+      changed.Fire();
+    };
+    return [
+      ui.row({ w: "full", wrap: true, align: "center", gap: 8 }, [
+        reviewText("Similar", { size: 17, weight: "semibold" }),
+        reviewText(results ? results.count + (results.count === 1 ? " match" : " matches") +
+          " · " + results.checked + " checked" + (results.bounded ? " · limited scan" : "")
+          : "Find identical and similar files", { color: "text-weak", grow: 1 }),
+        reviewButton(state.phase === "similar" ? "Comparing…" : results ? "Refresh matches" : "Find matches",
+          findSimilar, { variant: results ? "outline" : "primary" }),
+      ]),
+      ...(results?.count === 0 ? [reviewText("No similar files found.", { color: "text-weak" })] : []),
+      ...(results?.matches || []).slice(start, start + 5).map(match => {
+        const key = JSON.stringify([match.left.path, match.right.path]);
+        const version = versionLabel(match.evidence);
+        return reviewSurface([
+          ui.row({ w: "full", wrap: true, align: "center", justify: "between", gap: 6 }, [
+            badge(similarityLabel(match), "success"),
+            reviewButton("Open diff", () => openComparison(match), { variant: "primary" }),
+          ]),
+          ...(version ? [reviewText(version, { color: "text-weak" })] : []),
+          fileRow(model, match.left, match, key + ":left", false),
+          ui.divider({ w: "full", color: "border-weak" }),
+          fileRow(model, match.right, match, key + ":right", false),
+        ], { key });
+      }),
+      ...(results?.matches.length > 5 ? [ui.row({ gap: 8, align: "center" }, [
+        reviewButton("Previous", () => changePage(-1), { disabled: !!state.phase || start === 0 }),
+        reviewText((state.similarPage + 1) + " / " + Math.ceil(results.matches.length / 5)),
+        reviewButton("Next", () => changePage(1), { disabled: !!state.phase || start + 5 >= results.matches.length }),
+      ])] : []),
+    ];
   }
 
   function renderScoreSection(scan) {
@@ -951,6 +1522,18 @@ module.exports = plugin.defineWindow((ctx) => {
     );
   }
 
+  function archiveEstimate(scan) {
+    const total = scan.totalBytes || 0;
+    const eligible = scan.eligibleBytes || 0;
+    return reviewSurface([
+      ui.row({ w: "full", wrap: true, align: "center", gap: 8 }, [
+        reviewText("Estimated archive  " + fmtBytes(eligible), { weight: "semibold", grow: 1 }),
+        reviewText("of " + fmtBytes(total) + " scanned", { color: "text-weak" }),
+      ]),
+      ui.progressBar({ value: Math.min(eligible, total), max: total || 1, tone: "accent", height: 6 }),
+    ], { gap: 6, pad: 10 });
+  }
+
   function renderPanel(view) {
     const scan = state.scan;
     const version = [
@@ -966,6 +1549,9 @@ module.exports = plugin.defineWindow((ctx) => {
       state.statusInfo && state.statusInfo.runs ? state.statusInfo.runs.length : 0,
       JSON.stringify(state.sections || {}),
       state.root,
+      helperDiag.state,
+      helperDiag.error ? "he" : "",
+      repairing ? "hr" : "",
       scan ? scan.scannedAt : "",
       scan && scan.settings ? scan.settings.cleanlinessThreshold : "",
     ].join(":");
@@ -976,25 +1562,17 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     return view.Memo("workspace-cleanup-panel", version, () => {
       const rows = [];
-      rows.push(
-        ui.row({ w: "full", align: "center", justify: "between", gap: 8 }, [
-          ui.col({ gap: 1, grow: 1, minW: 0 }, [
-            ui.text("Workspace Cleanup", { size: 14, weight: "semibold", color: "text-strong", truncate: true }),
-
-          ]),
+      rows.push(reviewSurface([
+        ui.row({ w: "full", align: "center", gap: 8 }, [
+          ui.text("Workspace Cleanup", { size: 20, weight: "bold", color: "text-strong", grow: 1 }),
           ui.iconButton({
-            icon: "refresh",
-            label: "Rescan workspace",
-            disabled: !!state.phase,
+            icon: "refresh", label: "Rescan workspace",
+            disabled: !!state.phase || !!state.plan || !!fileReview().confirmation,
             onPress: () => scanWorkspace(),
           }),
-        ])
-      );
-      if (state.root) {
-        rows.push(
-          ui.text(state.root, { size: 12, color: "text-weak", mono: true, wrap: true, selectable: true })
-        );
-      }
+        ]),
+        ...(state.root ? [reviewText(state.root, { size: 11, color: "text-weak", selectable: true })] : []),
+      ], { pad: 10, gap: 4, fill: "bg-base", borderWidth: 0 }));
 
       if (state.error) {
         rows.push(ui.text(state.error, { size: 12, color: "status-danger", wrap: true }));
@@ -1022,107 +1600,90 @@ module.exports = plugin.defineWindow((ctx) => {
             onPress: () => scanWorkspace(),
           })
         );
-        return ui.col({ w: "full", pad: 16, gap: 12, fill: "bg-base", scrollY: true }, rows.filter(Boolean));
+        if (state.error || helperDiag.state === "error" || helperDiag.state === "node") {
+          rows.push(renderTroubleshooting());
+        }
+        return ui.col({ w: "full", h: "full", pad: 16, gap: 12, fill: "bg-base", scrollY: true }, rows.filter(Boolean));
       }
 
-      rows.push(ui.divider({ w: "full", color: "border-weak" }));
-      rows.push(ui.col({
-        w: "full", pad: 16, gap: 12, radius: 16, fill: "surface-1",
-        gradient: ["surface-1", "surface-2"], angle: 180, border: "border-weak", borderWidth: 1,
-      }, [
-        ui.row({ w: "full", gap: 12, align: "center" }, [
-          ui.col({ grow: 1, gap: 4 }, [
-            ui.text("Estimated archive", { size: 12, color: "text-weak" }),
-            ui.metric({ text: fmtBytes(scan.eligibleBytes || 0), value: scan.eligibleBytes || 0,
-              size: 28, weight: "bold", dir: "ltr" }),
-          ]),
-          ui.col({ align: "end", gap: 4 }, [
-            ui.text("Candidates", { size: 12, color: "text-weak" }),
-            ui.metric({ text: fmtNum(scan.candidateCount), value: scan.candidateCount, size: 22, weight: "semibold" }),
-          ]),
-        ]),
-        ui.divider({ w: "full", color: "border-weak" }),
-        renderScoreSection(scan),
-      ]));
-      for (const file of scan.largest || []) {
-        rows.push(ui.text(fmtBytes(file.size) + " · " + file.relativePath, { wrap: true, size: 11 }));
+      const model = fileReview();
+      rows.push(ui.tabs({
+        key: "cleanup-tabs", w: "full", variant: "pill", size: "small", value: model.section,
+        items: reviewTabs,
+        onChange: ev => switchReviewSection(ev?.value),
+      }));
+      const actions = !state.plan && !model.confirmation ? selectionBar(model) : null;
+      if (state.plan || state.actionError || state.actionNote) {
+        if (state.plan) rows.push(renderPlanSection(scan));
+        else {
+          if (state.actionError) rows.push(reviewText(state.actionError, { color: "status-danger" }));
+          if (state.actionNote) rows.push(reviewText(state.actionNote, { color: "status-success" }));
+        }
       }
-      rows.push(ui.divider({ w: "full", color: "border-weak" }));
-      rows.push(renderPlanSection(scan));
-      if (!state.plan) rows.push(similarFiles());
-      rows.push(renderModeSection(scan));
-
-      rows.push(
-        ui.collapsible(
-          {
-            key: "cleanup-candidates-section",
-            w: "full",
-            title: "Candidates & suggestions",
-            open: !!(state.sections && state.sections.candidates),
-            badge: String(scan.candidateCount || 0),
-            onToggle: (ev) => toggleSection("candidates", ev && ev.open),
-          },
-          [ui.col({ w: "full", pad: 8, gap: 6 }, [renderCandidates(scan)])]
-        )
-      );
-
-      rows.push(renderHistory());
-
-      const excluded = (scan.coverage && scan.coverage.excludedPrefixes) || [];
-      if (excluded.length) {
-        rows.push(
-          ui.collapsible(
-            {
-              key: "cleanup-excluded",
-              w: "full",
-              title: "Excluded from the score (protected / dependency / ignored trees)",
-              open: !!(state.sections && state.sections.excluded),
-              badge: String(excluded.length),
-              onToggle: (ev) => toggleSection("excluded", ev && ev.open),
-            },
-            [
-              ui.col(
-                { w: "full", pad: 8, gap: 2 },
-                excluded.slice(0, 60).map((p, i) =>
-                  ui.text(p, { key: "exc-" + i, size: 11, color: "text-weak", mono: true, wrap: true })
-                )
-              ),
-            ]
-          )
-        );
+      if (!state.plan) {
+        if (model.confirmation) rows.push(workspaceReview(model));
+        else if (model.section === "overview") rows.push(renderScanDetails(scan));
+        else {
+          rows.push(workspaceReview(model));
+          if (model.section === "archive" && !model.confirmation) rows.push(renderHistory());
+        }
       }
-
-      if (Array.isArray(scan.warnings) && scan.warnings.length) {
-        rows.push(
-          ui.col(
-            { w: "full", gap: 2 },
-            scan.warnings.slice(0, 8).map((w, i) =>
-              ui.text("! " + w, { key: "scan-warn-" + i, size: 10, color: "status-warning", wrap: true })
-            )
-          )
-        );
-      }
-
-      const settings = scan.settings || {};
-      rows.push(
-        ui.text(
-          "Nothing is permanently deleted: delete recommendations are quarantined to " +
-            (settings.stateDir || ".workspace-cleanup") +
-            "/archive/<runId>/ and can be rolled back. Ignore patterns: .cleanupignore" +
-            (settings.ignoreFile ? " (loaded)" : "") +
-            " · optional config: workspace-cleanup.config.json" +
-            (settings.configFile ? " (loaded)" : "") +
-            " · min age " +
-            (settings.minAgeHours != null ? settings.minAgeHours : 24) +
-            "h · threshold " +
-            (settings.cleanlinessThreshold != null ? settings.cleanlinessThreshold : 80) +
-            " · rules-only classification (no model task context in this host)",
-          { size: 11, color: "text-weak", wrap: true }
-        )
-      );
-
-      return ui.col({ w: "full", pad: 16, gap: 10, fill: "bg-base", scrollY: true }, rows.filter(Boolean));
+      return ui.col({ w: "full", h: "full", pad: 12, gap: 8, fill: "bg-base" }, [
+        ui.col({ w: "full", grow: 1, minH: 0, gap: 10, scrollY: true }, rows.filter(Boolean)),
+        ...(actions ? [actions] : []),
+      ]);
     });
+  }
+
+  function renderScanDetails(scan) {
+    const model = fileReview();
+    const view = model.views.overview;
+    const page = view.page;
+    const visible = (page?.files || []).filter(file => !isKept(model, file));
+    const rows = [
+      reviewSurface([renderScoreSection(scan)]),
+      ...(scan.truncated || scan.score?.complete === false || page?.limited
+        ? [reviewText("Scan is incomplete: some files may be missing. Review scan limits in Advanced.", { color: "status-warning" })] : []),
+      ui.row({ w: "full", wrap: true, gap: 6, align: "center" }, [
+        ui.text("Needs attention", { size: 16, weight: "semibold", grow: 1 }),
+        ...(page ? [badge(fmtNum(page.total) + " found", "neutral")] : []),
+      ]),
+      reviewText("Cleanup suggestions and uncertain files. Review each reason before deciding.", { color: "text-weak" }),
+      reviewText("Kept files return for review if their size or modified time changes.", { color: "text-weak", size: 11 }),
+      ...(model.error ? [reviewText(model.error, { color: "status-danger" })] : []),
+      ...(model.note ? [reviewText(model.note, { color: "status-success" })] : []),
+      ...(!page ? [reviewText(state.phase ? "Loading files…" : "File list not loaded.", { color: "text-weak" }),
+        ...(!state.phase ? [reviewButton("Load files", () => reviewTask(loadReview))] : [])] : []),
+      ...(page ? visible.map(file => reviewSurface([fileRow(model, file)], { key: "attention-" + file.path, gap: 2, pad: 6 })) : []),
+      ...(page && !visible.length ? [reviewText(page.total ? "No unkept files on this page." : "No files need attention in this scan.", { color: "text-weak" })] : []),
+      ...(page && page.nextOffset < page.total ? [ui.row({ gap: 8, align: "center", wrap: true }, [
+        reviewText(page.files.length + " of " + page.total + " found loaded"),
+        reviewButton("Load more", () => reviewTask(async (call, current) => {
+          const previous = view.page.files;
+          view.offset = view.page.nextOffset;
+          await loadReview(call, current, "overview");
+          const existing = new Set(previous.map(file => file.path));
+          if (view.page.nextOffset <= view.offset) throw new Error("The file list changed while loading. Rescan and try again.");
+          view.page.files = previous.concat(view.page.files.filter(file => !existing.has(file.path)));
+        }), { disabled: !!state.phase }),
+      ])] : []),
+      ui.collapsible({ key: "cleanup-advanced", title: "Advanced", open: !!state.sections.advanced,
+        onToggle: ev => toggleSection("advanced", !!ev.open) }, [ui.col({ w: "full", gap: 10, pad: 8 }, [
+          archiveEstimate(scan), renderPlanSection(scan), renderModeSection(scan),
+          ...(scan.largest?.length ? [ui.collapsible({ key: "cleanup-largest", title: "Largest candidates", open: !!state.sections.largest,
+            onToggle: ev => toggleSection("largest", !!ev.open) },
+            scan.largest.map(file => reviewText(fmtBytes(file.size) + " · " + file.relativePath, { color: "text-weak" })))] : []),
+          ...((scan.coverage?.excludedPrefixes || []).length ? [ui.collapsible({ key: "cleanup-excluded", title: "Excluded paths", open: !!state.sections.excluded,
+            onToggle: ev => toggleSection("excluded", !!ev.open) },
+            scan.coverage.excludedPrefixes.slice(0, 60).map(path => reviewText(path, { color: "text-weak" })))] : []),
+        ].filter(Boolean))]),
+      ui.collapsible({ key: "cleanup-repair", title: "Troubleshooting & repair", open: !!state.sections.repair,
+        onToggle: ev => toggleSection("repair", !!ev.open) }, [ui.col({ w: "full", gap: 8, pad: 8 }, [
+          renderTroubleshooting(),
+        ])]),
+      ...(scan.warnings || []).slice(0, 8).map(warning => reviewText(warning, { color: "status-warning" })),
+    ];
+    return ui.col({ w: "full", gap: 10 }, rows.filter(Boolean));
   }
 
   ctx.AddCommand({

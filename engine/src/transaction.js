@@ -584,6 +584,7 @@ function compactPlan(plan, token) {
       score: entry.score,
       reasons: entry.reasons,
       sha256: entry.sha256,
+      mtimeMs: entry.mtimeMs,
       valueScore: entry.valueScore,
       valueClass: entry.valueClass,
       recommendation: entry.recommendation,
@@ -910,6 +911,7 @@ export async function planWorkspace(inputRoot, inputConfig = {}, options = {}) {
       recommendation: candidate.recommendation,
       action,
       execution,
+      ...(requested && options.recycleDeletes === true ? { reviewSelection: true, recycle: requested === 'delete' } : {}),
       decisionSource: requested ? 'operator' : candidate.decisionSource,
       selectionReason: requested ? 'operator-decision' : candidate.selectionReason,
       valueReasons: Array.isArray(candidate.valueReasons) ? [...candidate.valueReasons] : [],
@@ -1858,6 +1860,27 @@ export async function applyPlan(inputRoot, inputConfig = {}, reference, options 
           continue
         }
 
+        if (entry.reviewSelection === true) {
+          const current = await explainPath(context.root, rel, context.config)
+          if (current.protected || current.ignored || current.tracked || !current.managed) {
+            throw new HygieneError('file is protected by current workspace policy', 'PROTECTED_PATH')
+          }
+        }
+        if (entry.recycle === true) {
+          if (typeof options.recycleFile !== 'function') {
+            throw new HygieneError('Recycle Bin is unavailable', 'RECYCLE_UNAVAILABLE')
+          }
+          await options.recycleFile(source.absolute)
+          const catalogUpdate = await catalogRemoveAfterSourceAction(context, rel)
+          run.entries.push({ ...entry, relativePath: rel, status: 'recycled', execution: 'recycle' })
+          run.counts.recycled = (run.counts.recycled ?? 0) + 1
+          run.bytes += entry.size
+          if (catalogUpdate.error) appendCatalogError(run, rel, 'recycle', catalogUpdate.error)
+          await writeJsonAtomic(runPath(context.stateRoot, runId), run)
+          await appendJsonl(eventPath(context.stateRoot), { schemaVersion: 1, event: 'file-recycled', runId, relativePath: rel })
+          continue
+        }
+
         const destination = await collisionSafeDestination(context.archiveRoot, runId, rel)
         const archivedRelativePath = toPosixPath(relative(context.archiveRoot, destination.absolute))
         failureRecord = { ...entry, status: 'failed', archivedRelativePath }
@@ -1922,7 +1945,7 @@ export async function applyPlan(inputRoot, inputConfig = {}, reference, options 
     run.status = aborted
       ? 'aborted'
       : run.counts.failed > 0
-      ? (run.counts.quarantined > 0 ? 'partial' : 'failed')
+      ? (run.counts.quarantined > 0 || run.counts.recycled > 0 ? 'partial' : 'failed')
       : 'completed'
     await writeJsonAtomic(runPath(context.stateRoot, runId), run)
     await updatePlanStatus(context, plan, { status: 'applied', lastRunId: runId, appliedAt: run.completedAt })
@@ -2029,7 +2052,9 @@ export async function restoreRun(inputRoot, inputConfig = {}, reference, options
   // A completed run containing only retain/review decisions did not move any
   // files. Report that explicitly instead of converting its lifecycle status
   // to `restored`, which would falsely suggest that a rollback occurred.
-  const restorableEntries = (run.entries ?? []).filter(entry => RESTORE_ENTRY_STATUSES.includes(entry.status))
+  const selection = options.paths === undefined ? null : new Set(options.paths.map(safeRelativePath))
+  const selected = entry => !selection || selection.has(entry.relativePath)
+  const restorableEntries = (run.entries ?? []).filter(entry => selected(entry) && RESTORE_ENTRY_STATUSES.includes(entry.status))
   if (restorableEntries.length === 0 && run.status !== 'restored') {
     return {
       ok: false,
@@ -2058,9 +2083,9 @@ export async function restoreRun(inputRoot, inputConfig = {}, reference, options
   }
   if (options.dryRun === true) {
     const pendingEntries = (run.entries ?? [])
-      .filter(entry => RESTORE_ENTRY_STATUSES.includes(entry.status)
+      .filter(entry => selected(entry) && RESTORE_ENTRY_STATUSES.includes(entry.status)
         && Boolean(entry.archivedRelativePath ?? entry.organizedRelativePath))
-    const pending = pendingEntries.slice(0, 100)
+    const pending = pendingEntries
       .map(entry => ({
       relativePath: entry.relativePath,
       directory: entry.directory,
@@ -2072,7 +2097,7 @@ export async function restoreRun(inputRoot, inputConfig = {}, reference, options
         status: entry.status,
       }))
     const unrecoverableEntries = (run.entries ?? [])
-      .filter(entry => RESTORE_ENTRY_STATUSES.includes(entry.status)
+      .filter(entry => selected(entry) && RESTORE_ENTRY_STATUSES.includes(entry.status)
         && !entry.archivedRelativePath && !entry.organizedRelativePath)
     const unrecoverable = unrecoverableEntries.slice(0, 100)
       .map(entry => ({
@@ -2141,7 +2166,7 @@ export async function restoreRun(inputRoot, inputConfig = {}, reference, options
       // An apply interrupted after moving a file records `aborted`; if its
       // archive path is present it is just as recoverable as a quarantined or
       // failed entry and must remain eligible for a later restore attempt.
-      if (!RESTORE_ENTRY_STATUSES.includes(entry.status)) continue
+      if (!selected(entry) || !RESTORE_ENTRY_STATUSES.includes(entry.status)) continue
       let rel = String(entry?.relativePath ?? '')
       try {
         throwIfAborted(options.signal)
@@ -2292,6 +2317,7 @@ export async function restoreRun(inputRoot, inputConfig = {}, reference, options
       status: run.status,
     })
     const compacted = compactRestore(run, conflicts, errors, restored)
+    if (selection) compacted.ok = conflicts.length === 0 && errors.length === 0
     if (aborted) throw abortReason instanceof Error ? abortReason : new Error('operation aborted')
     return compacted
   } finally {
@@ -2299,8 +2325,8 @@ export async function restoreRun(inputRoot, inputConfig = {}, reference, options
   }
 }
 
-function compactRestore(run, conflicts = [], errors = [], restored = 0) {
-  const restoredCount = restored || (run.entries ?? []).filter(entry => ['restored', 'already-restored'].includes(entry.status)).length
+function compactRestore(run, conflicts = [], errors = [], restored = undefined) {
+  const restoredCount = restored ?? (run.entries ?? []).filter(entry => ['restored', 'already-restored'].includes(entry.status)).length
   return {
     ok: run.status === 'restored' && conflicts.length === 0 && errors.length === 0,
     runId: run.runId,
@@ -2378,7 +2404,7 @@ export async function status(inputRoot, inputConfig = {}, options = {}) {
         // symlink cannot make a read-only status query account for bytes
         // outside the configured archive boundary.
         const existing = await safeExistingFile(archivePath, context.archiveRoot, 'status archive')
-        if (existing) archivedEntries.push(entry)
+        if (existing) archivedEntries.push({ ...entry, runId: run.runId })
       } catch {
         // Missing, malformed, or redirected archive paths are not counted as
         // present bytes; the run record remains available for diagnostics.
@@ -2411,6 +2437,9 @@ export async function status(inputRoot, inputConfig = {}, options = {}) {
       ...(catalog?.counts ? { catalogEntries: Object.values(catalog.counts).reduce((sum, value) => sum + Number(value || 0), 0) } : {}),
     },
     catalog: catalog?.error ? catalog : projectCatalog(catalog, limit),
+    ...(options.includeArchived ? { archivedEntries: archivedEntries.map(entry => ({
+      runId: entry.runId, path: entry.relativePath, archivedPath: entry.archivedRelativePath, size: entry.size,
+    })) } : {}),
     latestPlan: plans[0] ? compactPlan(plans[0]) : null,
     latestRun: runs[0] ? compactRun(runs[0]) : null,
     plans: plans.slice(0, limit).map(plan => ({

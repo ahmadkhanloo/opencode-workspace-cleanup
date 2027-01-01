@@ -3,7 +3,7 @@
 //
 // The classification, ignore rules, cleanliness score, hash-bound expiring
 // plans, recoverable archive and restore journal all come from the vendored
-// upstream engine at ../plugins/workspace-cleanup/engine/src.
+// upstream engine at ../engine/src.
 //
 //   node workspace-cleanup.mjs scan    [--root DIR] [--json] [--limit N]
 //   node workspace-cleanup.mjs plan    [--root DIR] [--json] [--include-review] [--include-retain]
@@ -19,12 +19,30 @@
 // quarantined into <root>/.workspace-cleanup/archive/<runId>/ and can be restored.
 
 import fs from "node:fs";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ENGINE = path.resolve(HERE, "..", "engine", "src");
+const exec = promisify(execFile);
+
+async function recycleFile(file) {
+  if (process.platform !== "win32") throw new Error("System Recycle Bin is supported on Windows.");
+  const shell = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  await exec(shell, ["-NoProfile", "-NonInteractive", "-STA", "-File", path.join(HERE, "workspace-recycle.ps1")], {
+    env: { ...process.env, WORKSPACE_CLEANUP_RECYCLE_PATH: file },
+    windowsHide: true,
+    timeout: 45000,
+  });
+}
+
+function request(opts) {
+  return JSON.parse(decodeURIComponent(opts.request ?? "null"));
+}
+
 const engineUrl = (name) => pathToFileURL(path.join(ENGINE, name)).href;
 
 // OpenCode-port defaults on top of the upstream resolveConfig() defaults.
@@ -325,6 +343,8 @@ async function main() {
     console.log(
       "Usage:\n" +
         "  workspace-cleanup.mjs scan    [--root DIR] [--json] [--limit N]\n" +
+        "  workspace-cleanup.mjs inventory [--root DIR] --json [--offset N] [--limit N]\n" +
+        "  workspace-cleanup.mjs archives [--root DIR] --json [--offset N] [--limit N]\n" +
         "  workspace-cleanup.mjs similar [--root DIR] --json [--limit N]\n" +
         "  workspace-cleanup.mjs plan    [--root DIR] [--json] [--include-review] [--include-retain]\n" +
         "  workspace-cleanup.mjs apply   [--root DIR] --plan ID --token TOKEN [--json]\n" +
@@ -334,7 +354,7 @@ async function main() {
     );
     return 0;
   }
-  if (!["scan", "similar", "plan", "apply", "restore", "status", "explain"].includes(cmd)) {
+  if (!["scan", "inventory", "diff", "similar", "plan", "apply", "archives", "restore", "status", "explain"].includes(cmd)) {
     throw new Error("Unknown command: " + cmd);
   }
   const root = path.resolve(String(opts.root || process.cwd()));
@@ -357,7 +377,10 @@ async function main() {
     const { cleanliness } = await import(engineUrl("inventory.js"));
     const scan = await scanWorkspace(root, config);
     const score = cleanliness(scan);
-    const candidates = (scan.candidates || []).map(slimCandidate);
+    const candidates = (scan.candidates || []).map(slimCandidate).sort((a, b) => {
+      const rank = c => ["delete", "archive"].includes(c.action) ? 0 : c.action === "review" ? 1 : 2;
+      return rank(a) - rank(b) || (b.size || 0) - (a.size || 0) || a.relativePath.localeCompare(b.relativePath);
+    });
     const largest = [...candidates].sort((a,b) => b.size - a.size).slice(0, 3);
     const { selectCandidates } = await import(engineUrl("scan.js"));
     const eligible = selectCandidates(scan, {
@@ -406,14 +429,54 @@ async function main() {
         ? { complete: scan.catalogCoverage.complete, truncated: scan.catalogCoverage.truncated, excludedPrefixes: scan.catalogCoverage.excludedPrefixes || [] }
         : null,
     };
+  } else if (cmd === "inventory") {
+    const { inventory } = await import("./workspace-review.mjs");
+    out = { ok: true, ...(await inventory(root, config, {
+      ...request(opts), offset: Math.max(0, Math.floor(num(opts.offset, 0))), limit: Math.min(40, limit),
+    })) };
+  } else if (cmd === "diff") {
+    const { compareFiles } = await import("./workspace-review.mjs");
+    out = { ok: true, ...(await compareFiles(root, config, request(opts), Math.max(0, Math.floor(num(opts.offset, 0))))) };
   } else if (cmd === "similar") {
     const { findSimilar } = await import("./workspace-similarity.mjs");
-    out = { ok: true, ...(await findSimilar(root, config, limit)) };
+    const { evidence } = await import("./workspace-review.mjs");
+    const result = await findSimilar(root, config, limit);
+    out = { ok: true, ...result,
+      matches: result.matches.map(match => ({ ...match, evidence: evidence(match.left, match.right) })),
+    };
   } else if (cmd === "plan") {
     const { planWorkspace } = await import(engineUrl("transaction.js"));
     let scan;
     let pair;
-    if (opts.pair) {
+    const review = request(opts);
+    if (review !== null) {
+      if (!Array.isArray(review) || !review.length || review.some(item =>
+        typeof item.path !== "string" || !["archive", "delete"].includes(item.action) ||
+        !Number.isFinite(item.modified) || !Number.isFinite(item.size))) throw new Error("Invalid file decisions");
+      const paths = new Set(review.map(item => item.path));
+      if (paths.size !== review.length) throw new Error("Duplicate file decisions");
+      const { scanWorkspace } = await import(engineUrl("scan.js"));
+      const { workspaceContext } = await import(engineUrl("transaction.js"));
+      const context = await workspaceContext(root, config);
+      const relativeArchive = path.relative(context.root, context.archiveRoot);
+      if (review.some(item => item.action === "archive") &&
+          (!relativeArchive || relativeArchive === ".." || relativeArchive.startsWith(".." + path.sep) || path.isAbsolute(relativeArchive))) {
+        throw new Error("Review archive must be inside the workspace. Check the archive configuration.");
+      }
+      scan = await scanWorkspace(root, config);
+      if (scan.truncated) throw new Error("Inventory scan is incomplete. No files moved.");
+      const returned = new Map(scan.catalogEntries.map(item => [item.relativePath, item]));
+      for (const item of review) {
+        const current = returned.get(item.path);
+        if (!current || !current.comparisonAllowed || current.valueClass === "protected") {
+          throw new Error("Protected or excluded file: " + item.path);
+        }
+        if (current.size !== item.size || current.mtimeMs !== item.modified) {
+          throw new Error("File changed. Refresh the inventory: " + item.path);
+        }
+      }
+      scan.candidates = scan.candidates.filter(candidate => paths.has(candidate.relativePath));
+    } else if (opts.pair) {
       pair = JSON.parse(decodeURIComponent(opts.pair));
       const { scanWorkspace } = await import(engineUrl("scan.js"));
       const { validatePair } = await import("./workspace-similarity.mjs");
@@ -424,13 +487,22 @@ async function main() {
       const paths = JSON.parse(decodeURIComponent(opts.exclude));
       if (!Array.isArray(paths) || paths.some(p => typeof p !== "string")) throw new Error("Invalid exclusions");
       const excluded = new Set(paths);
+      const kept = opts.kept ? JSON.parse(decodeURIComponent(opts.kept)) : [];
+      if (!Array.isArray(kept) || kept.some(item => typeof item.path !== "string" || !Number.isFinite(item.size) || !Number.isFinite(item.modified))) throw new Error("Invalid kept-file records");
       const { scanWorkspace } = await import(engineUrl("scan.js"));
       scan = await scanWorkspace(root, config);
+      const current = new Map(scan.catalogEntries.map(item => [item.relativePath, item]));
+      for (const item of kept) {
+        const file = current.get(item.path);
+        if (file && file.size === item.size && file.mtimeMs === item.modified) excluded.add(item.path);
+      }
       scan.candidates = scan.candidates.filter(c => !excluded.has(c.relativePath));
     }
     const plan = await planWorkspace(root, config, {
       scan,
-      decisions: pair ? [{ relativePath: pair.move.path, action: "archive" }] : undefined,
+      decisions: review ? review.map(item => ({ relativePath: item.path, action: item.action }))
+        : pair ? [{ relativePath: pair.move.path, action: "archive" }] : undefined,
+      recycleDeletes: review !== null,
       includeMedium: opts.includeMedium === true,
       includeRetain: opts.includeRetain === true,
       includeReview: opts.includeReview === true,
@@ -443,7 +515,20 @@ async function main() {
         plan.entries[0].sha256 !== pair.move.hash || plan.entries[0].execution !== "quarantine")) {
       throw new Error("File is ineligible or changed. Check age and archive limits.");
     }
-    out = slimPlan(plan, limit);
+    if (review) {
+      const entries = new Map(plan.entries.map(entry => [entry.relativePath, entry]));
+      for (const item of review) {
+        const entry = entries.get(item.path);
+        if (!entry || entry.action !== item.action || entry.size !== item.size || entry.mtimeMs !== item.modified) {
+          throw new Error("File changed or is ineligible: " + item.path + ". " + plan.warnings.join(" "));
+        }
+      }
+    }
+    out = slimPlan(plan, review ? review.length : limit);
+    if (review) {
+      const { workspaceContext } = await import(engineUrl("transaction.js"));
+      out.archiveRoot = (await workspaceContext(root, config)).archiveRoot;
+    }
     if (pair) out.pair = pair;
     const { verificationCommands } = await import(engineUrl("verification.js"));
     out.checks = (await verificationCommands(root, config)).map(c => [c.command, ...c.args]);
@@ -454,7 +539,7 @@ async function main() {
     const ref = { planId: String(opts.plan), token: String(opts.token) };
     const options = {
       confirm: opts.confirm !== false, dryRun: opts.dryRun === true,
-      organize: opts.organize === true, permanentDelete: false, catalogConfirm: false,
+      organize: opts.organize === true, permanentDelete: false, catalogConfirm: false, recycleFile,
     };
     let verify;
     if (opts.verify && !opts.dryRun) {
@@ -484,11 +569,22 @@ async function main() {
         out.verificationError = error.message;
       }
     }
+  } else if (cmd === "archives") {
+    const { status } = await import(engineUrl("transaction.js"));
+    const { archivedEntries } = await status(root, config, { includeArchived: true });
+    const offset = Math.max(0, Math.floor(num(opts.offset, 0)));
+    out = { ok: true, total: archivedEntries.length, files: archivedEntries.slice(offset, offset + Math.min(limit, 40)) };
   } else if (cmd === "restore") {
     if (!opts.run) throw new Error("--run is required");
     const { restoreRun } = await import(engineUrl("transaction.js"));
-    const res = await restoreRun(root, config, { runId: String(opts.run) }, { confirm: true, dryRun: opts.dryRun === true });
-    out = { ok: res.ok !== false, ...res };
+    const paths = request(opts);
+    if (paths !== null && (!Array.isArray(paths) || !paths.length || paths.some(item => typeof item !== "string"))) {
+      throw new Error("Invalid restore selection");
+    }
+    const res = await restoreRun(root, config, { runId: String(opts.run) }, {
+      confirm: true, dryRun: opts.dryRun === true, paths: paths ?? undefined,
+    });
+    out = { ...res, ok: paths !== null && Array.isArray(res.conflicts) ? true : res.ok !== false };
   } else if (cmd === "status") {
     const { status } = await import(engineUrl("transaction.js"));
     out = slimStatus(await status(root, config, { limit: 20 }));

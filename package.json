@@ -1,7 +1,7 @@
 {
   "name": "opencode-workspace-cleanup",
-  "version": "0.6.2",
-  "description": "Review duplicate files and archive selected workspace artifacts with rollback in OpenCode Desktop V2",
+  "version": "0.9.0",
+  "description": "Review workspace artifacts, identical files and similar text. Archive, recycle and selectively restore reviewed files.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -20,7 +20,8 @@
     "plugin.toml",
     "engine",
     "scripts",
-    "helper-sources.js"
+    "helper-sources.js",
+    "helper-packed.js"
   ],
   "engines": {
     "node": ">=22"

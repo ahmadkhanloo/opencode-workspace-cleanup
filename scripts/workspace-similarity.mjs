@@ -5,7 +5,7 @@ import { explainPath, scanWorkspace } from "../engine/src/scan.js";
 
 const maxBytes = 32 * 1024 * 1024;
 const textLimit = 256 * 1024;
-const textTypes = new Set([".txt", ".md", ".csv", ".json", ".log", ".html", ".xml", ".yaml", ".yml", ".tsv"]);
+export const textTypes = new Set([".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".r", ".rs", ".go", ".java", ".c", ".cpp", ".h", ".cs", ".css", ".sql", ".toml", ".ps1", ".sh", ".txt", ".md", ".csv", ".json", ".log", ".html", ".xml", ".yaml", ".yml", ".tsv"]);
 
 // Compare overlapping three-word sequences, keeping punctuation and case.
 function shingles(bytes) {
@@ -25,7 +25,7 @@ function shingles(bytes) {
   return set.size >= 12 ? set : null;
 }
 
-async function inspect(root, item) {
+export async function inspect(root, item, includeText = false) {
   const file = path.resolve(root, item.relativePath);
   if (await realpath(file) !== file) throw new Error("Indirect path");
   const handle = await open(file, "r");
@@ -38,7 +38,7 @@ async function inspect(root, item) {
     const text = stat.size <= textLimit && textTypes.has(path.extname(file).toLowerCase());
     const chunks = [];
     let size = 0;
-    for await (const chunk of handle.createReadStream({ autoClose: false, end: stat.size - 1 })) {
+    if (stat.size > 0) for await (const chunk of handle.createReadStream({ autoClose: false, end: stat.size - 1 })) {
       hash.update(chunk);
       size += chunk.length;
       if (text) chunks.push(chunk);
@@ -50,24 +50,26 @@ async function inspect(root, item) {
     return {
       file: { path: item.relativePath, size, hash: hash.digest("hex"), modified: stat.mtimeMs },
       words: text ? shingles(Buffer.concat(chunks)) : null,
+      ...(includeText && text ? { textBytes: Buffer.concat(chunks) } : {}),
     };
   } finally {
     await handle.close();
   }
 }
 
-export async function findSimilar(root, config, limit) {
+export async function findSimilar(root, config, limit, inventory) {
   // Document extensions are searchable even when the normal policy protects them.
-  const scan = await scanWorkspace(root, {
+  const scan = inventory ?? await scanWorkspace(root, {
     ...config, candidateExtensions: [...new Set([...config.candidateExtensions, "txt", "md"])],
   });
   const groups = new Map();
   const texts = new Map();
   const matches = [];
+  const assessed = new Set();
   let checked = 0, bytes = 0, skipped = 0, comparisons = 0;
   let bounded = scan.truncated;
   const files = scan.catalogEntries.filter(f =>
-    f.valueClass !== "protected" && f.size > 0 && f.name !== "workspace-cleanup.config.json");
+    f.comparisonAllowed && f.name !== "workspace-cleanup.config.json");
   for (const item of files) {
     if (item.size > maxBytes || checked >= 2000 || bytes + item.size > 256 * 1024 * 1024) {
       skipped++;
@@ -84,16 +86,18 @@ export async function findSimilar(root, config, limit) {
     checked++;
     const { file, words } = current;
     const ext = path.extname(file.path).slice(1).toLowerCase();
-    file.readOnly = (ext === "txt" || ext === "md") && !config.candidateExtensions.includes(ext);
+    file.readOnly = item.valueClass === "protected" || ((ext === "txt" || ext === "md") && !config.candidateExtensions.includes(ext));
+    if (words) assessed.add(file.path);
     if (groups.has(file.hash)) {
       matches.push({ kind: "identical", left: groups.get(file.hash), right: file });
-      continue;
+    } else {
+      groups.set(file.hash, file);
     }
-    groups.set(file.hash, file);
     if (!words) continue;
 
     const previous = texts.get(ext) || [];
     for (const other of previous) {
+      if (other.file.hash === file.hash) continue;
       if (comparisons >= 10000) {
         bounded = true;
         break;
@@ -115,7 +119,7 @@ export async function findSimilar(root, config, limit) {
   }
   matches.sort((a, b) => (b.similarity ?? 1) - (a.similarity ?? 1) || b.right.size - a.right.size);
   return { checked, skipped, bounded: bounded || skipped > 0 || matches.length > limit,
-    count: matches.length, matches: matches.slice(0, limit) };
+    count: matches.length, matches: matches.slice(0, limit), ...(inventory ? { assessed } : {}) };
 }
 
 export async function validatePair(scan, config, pair) {
